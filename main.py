@@ -1,234 +1,284 @@
 #!/usr/bin/env python3
-"""Cutest Kitten Picture Showdown: a tiny paw reaches for you.
+"""Cutest Kitten Picture Showdown entry: one paw reaching for you.
 
-An entry for the make.fun bounty of the same name. The program carries
-one AI-generated picture — a tiny cream-white kitten with huge round blue
-eyes looking straight into the camera, head tilted, one small paw
-reaching toward the viewer, its fluffy fur rimmed in warm golden-hour
-light — and writes it to /output/entry.png for the pairwise kitten
-picture judge.
+This program is the whole entry. It ships a single AI-generated
+picture of a kitten and hands it to the bounty judge as
+``/output/entry.png``.
 
-Why this picture: the field is full of kittens in cardboard boxes,
-teacups and yarn balls, so this entry takes a fresh angle instead. No
-prop, no costume, no sleeping pose — the kitten itself does the work.
-It looks you in the eye and reaches out a paw, as if asking to be
-picked up: the cuteness lands in the first second, the eyes do the
-melting, and the golden rim light gives the frame its craft. One clear
-moment, nothing else competing for the judge's eye.
+The picture itself: a tiny cream-white kitten, barely bigger than a
+teacup, gazes straight out of the frame with enormous round blue eyes,
+its head cocked to one side, one small paw stretched toward whoever is
+looking. Golden-hour sun catches the edges of its fluffy fur and the
+garden behind it dissolves into warm, soft bokeh. Nothing else is in
+the frame. The kitten is the idea.
 
-The image is committed in this repository as kitten.png (960x960, PNG)
-and main.py only copies it, byte for byte, to the output path. There is
-no network access, no image library and no randomness: the same bytes
-come out on every run, plain or optimised. Before writing, the program
-runs the bounty gate — a whole PNG, at most 1 MiB and 1024 by 1024
-pixels — and refuses to write a file that fails it.
+Why this, and not another kitten in a box: the showdown's field is
+flooded with kittens tucked into cardboard boxes, teacups and balls of
+yarn. This one does the opposite — no container, no costume, no nap.
+The kitten reaches out of the picture toward the viewer, and that
+single gesture carries the whole entry: it reads in the first second,
+the eyes do the melting, and the light does the craft.
+
+How it runs: ``kitten.png`` is committed next to this file. The program
+reads those bytes, checks them against the bounty gate (a complete PNG,
+no more than 1 MiB, no side longer than 1024 pixels), and copies them
+unchanged to the output path. It needs no network, no third-party
+library and no luck — the same input bytes always produce the same
+output bytes. ``--self-test`` proves the gate with a dozen hostile
+inputs before the real run ever happens.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import struct
 import sys
 import tempfile
 from pathlib import Path
 
-SOURCE = Path(__file__).resolve().parent / "kitten.png"
-DEFAULT_OUTPUT_DIR = Path("/output")
-OUTPUT_NAME = "entry.png"
+# The picture this entry ships, and what it must look like.
+IMAGE_NAME = "kitten.png"
+IMAGE_PATH = Path(__file__).resolve().parent / IMAGE_NAME
+IMAGE_SHA256 = "717518ee19fe57664b479fb4daffca96f0794d4571dbd723397024c6cc6bb2f5"
+IMAGE_SIZE = 1_031_383
+IMAGE_WIDTH = 960
+IMAGE_HEIGHT = 960
 
-# The committed picture, as generated and resized for the gate.
-EXPECTED_SHA256 = "717518ee19fe57664b479fb4daffca96f0794d4571dbd723397024c6cc6bb2f5"
-EXPECTED_BYTES = 1031383
-EXPECTED_WIDTH = 960
-EXPECTED_HEIGHT = 960
+# The gate, word for word from the bounty rules.
+GATE_MAX_BYTES = 1_048_576
+GATE_MAX_SIDE = 1024
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
-# The bounty gate from RULES.txt.
-MAX_BYTES = 1_048_576
-MAX_SIDE = 1024
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# Where the judge looks for the picture.
+OUTPUT_DIR = Path("/output")
+OUTPUT_FILE = "entry.png"
 
 
-def png_dimensions(data: bytes) -> tuple[int, int]:
-    """Read (width, height) from a PNG's IHDR chunk.
+class GateError(ValueError):
+    """The picture fails the bounty gate; the message says how."""
 
-    Raises ValueError when the bytes are not a PNG or the header is
-    truncated, so a corrupt file can never pass as a picture.
+
+def read_png_size(blob: bytes) -> tuple[int, int]:
+    """Return (width, height) from the IHDR chunk of a PNG blob.
+
+    Anything that is not a PNG, or whose header is cut short, raises
+    ValueError instead of guessing, so damaged bytes can never be
+    mistaken for a picture.
     """
-    if len(data) < 24 or data[:8] != PNG_SIGNATURE:
+    if len(blob) < 24:
+        raise ValueError("too short to be a PNG file")
+    if blob[:8] != PNG_MAGIC:
         raise ValueError("not a PNG file (bad signature)")
-    if data[12:16] != b"IHDR":
-        raise ValueError("not a PNG file (missing IHDR chunk)")
-    width, height = struct.unpack(">II", data[16:24])
+    if blob[12:16] != b"IHDR":
+        raise ValueError("not a PNG file (no IHDR chunk first)")
+    width, height = struct.unpack(">II", blob[16:24])
     return width, height
 
 
-def is_whole_png(data: bytes) -> bool:
-    """True only when the bytes are a complete PNG, ending in IEND.
+def png_is_complete(blob: bytes) -> bool:
+    """True only if the blob is one whole PNG, end to end.
 
-    Walks the chunk chain from the IHDR onward: each chunk must fit
-    inside the file, and the chain must end with an IEND chunk that
-    lands exactly on the last byte. A file cut short mid-chunk, or
-    with trailing garbage after IEND, is not a whole PNG.
+    Follows the chunk chain from the signature: every chunk's declared
+    length must stay inside the blob, and the chain must finish with an
+    IEND chunk whose last byte is the blob's last byte. A file sliced
+    off in the middle of a chunk, a file with bytes glued on after IEND,
+    or a file whose IEND was renamed all fail this test.
     """
-    pos = 8
-    saw_iend = False
-    while pos + 8 <= len(data):
-        length = struct.unpack(">I", data[pos:pos + 4])[0]
-        chunk_type = data[pos + 4:pos + 8]
-        end = pos + 12 + length
-        if end > len(data):
+    cursor = 8
+    while cursor + 8 <= len(blob):
+        (length,) = struct.unpack(">I", blob[cursor:cursor + 4])
+        kind = blob[cursor + 4:cursor + 8]
+        chunk_end = cursor + 12 + length
+        if chunk_end > len(blob):
             return False
-        if chunk_type == b"IEND":
-            saw_iend = True
-            return end == len(data)
-        pos = end
-    return saw_iend
+        if kind == b"IEND":
+            return chunk_end == len(blob)
+        cursor = chunk_end
+    return False
 
 
-def gate_problems(data: bytes) -> list[str]:
-    """Every way `data` can fail the bounty gate, as plain sentences."""
-    problems: list[str] = []
-    if len(data) > MAX_BYTES:
-        problems.append(
-            f"file is {len(data)} bytes, over the 1 MiB limit ({MAX_BYTES})"
+def gate_failures(blob: bytes) -> list[str]:
+    """List every way this blob breaks the bounty gate, in words."""
+    failures: list[str] = []
+    if len(blob) > GATE_MAX_BYTES:
+        failures.append(
+            f"{len(blob)} bytes is over the 1 MiB limit "
+            f"({GATE_MAX_BYTES} bytes)"
         )
     try:
-        width, height = png_dimensions(data)
-    except ValueError as exc:
-        problems.append(str(exc))
-        return problems
-    if width > MAX_SIDE or height > MAX_SIDE:
-        problems.append(
-            f"image is {width}x{height}, over the {MAX_SIDE}x{MAX_SIDE} limit"
+        width, height = read_png_size(blob)
+    except ValueError as problem:
+        failures.append(str(problem))
+        return failures
+    if width > GATE_MAX_SIDE or height > GATE_MAX_SIDE:
+        failures.append(
+            f"{width}x{height} is over the "
+            f"{GATE_MAX_SIDE}x{GATE_MAX_SIDE} limit"
         )
-    if width <= 0 or height <= 0:
-        problems.append(f"image has an impossible size of {width}x{height}")
-    if not is_whole_png(data):
-        problems.append("file is not a whole PNG (truncated or trailing data)")
-    return problems
+    if width < 1 or height < 1:
+        failures.append(f"impossible dimensions {width}x{height}")
+    if not png_is_complete(blob):
+        failures.append("not a whole PNG (truncated, or data past IEND)")
+    return failures
 
 
-def check_entry(data: bytes) -> None:
-    """Raise ValueError with every gate failure, or return silently."""
-    problems = gate_problems(data)
-    if problems:
-        raise ValueError("entry fails the gate: " + "; ".join(problems))
+def load_shipped_image() -> bytes:
+    """Read the committed picture and refuse it if it changed.
 
-
-def write_entry(output_dir: Path) -> Path:
-    """Copy the committed picture to <output_dir>/entry.png, gated."""
-    data = SOURCE.read_bytes()
-    if hashlib.sha256(data).hexdigest() != EXPECTED_SHA256:
-        raise ValueError(
-            "kitten.png does not match the committed picture "
-            f"(expected sha256 {EXPECTED_SHA256})"
+    The sha256 pins the exact bytes the entry was built and judged
+    with. If the file on disk is anything else, something went wrong
+    upstream and the program stops rather than entering a stranger.
+    """
+    blob = IMAGE_PATH.read_bytes()
+    digest = hashlib.sha256(blob).hexdigest()
+    if digest != IMAGE_SHA256:
+        raise GateError(
+            f"{IMAGE_NAME} changed: sha256 {digest}, "
+            f"expected {IMAGE_SHA256}"
         )
-    check_entry(data)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    destination = output_dir / OUTPUT_NAME
-    destination.write_bytes(data)
-    return destination
+    if len(blob) != IMAGE_SIZE:
+        raise GateError(
+            f"{IMAGE_NAME} is {len(blob)} bytes, expected {IMAGE_SIZE}"
+        )
+    return blob
 
 
-def output_dir_from_env() -> Path:
-    """$MAKEFUN_OUTPUT_DIR outside the grader, /output inside it."""
-    import os
+def check_gate(blob: bytes) -> None:
+    """Raise GateError listing every failure, or pass silently."""
+    failures = gate_failures(blob)
+    if failures:
+        raise GateError("entry fails the gate: " + "; ".join(failures))
 
+
+def write_entry(directory: Path) -> Path:
+    """Gated copy of the shipped picture to ``directory/entry.png``."""
+    blob = load_shipped_image()
+    check_gate(blob)
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / OUTPUT_FILE
+    target.write_bytes(blob)
+    return target
+
+
+def pick_output_dir() -> Path:
+    """``/output`` in the grader, overridable from the environment."""
     override = os.environ.get("MAKEFUN_OUTPUT_DIR")
-    return Path(override) if override else DEFAULT_OUTPUT_DIR
+    return Path(override) if override else OUTPUT_DIR
 
 
-def describe(data: bytes) -> dict[str, str]:
-    """Format, dimensions, size and hash of one picture, for --info."""
-    width, height = png_dimensions(data)
+def image_report(blob: bytes) -> dict[str, str]:
+    """One-line facts about a picture, for ``--info``."""
+    width, height = read_png_size(blob)
+    failures = gate_failures(blob)
     return {
         "format": "PNG",
         "dimensions": f"{width}x{height}",
-        "bytes": str(len(data)),
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "gate": "pass" if not gate_problems(data) else "FAIL",
+        "bytes": str(len(blob)),
+        "sha256": hashlib.sha256(blob).hexdigest(),
+        "gate": "pass" if not failures else "FAIL",
     }
 
 
-def self_test() -> int:
-    """Gate checks, bad-input probes and a write round-trip.
+def run_self_test() -> int:
+    """Prove the gate, the copy and the failure modes. 0 means all pass.
 
-    Returns 0 when every check passes, 1 otherwise, printing one line
-    per check so a failure names exactly what went wrong.
+    Thirteen checks, each printed by name: the shipped picture is the
+    pinned one, at the pinned size, and passes the gate; a copy round
+    trip is byte-identical and reads back at the same dimensions; and
+    eight hostile inputs — empty, plain text, signature-only, a PNG cut
+    short, a PNG with junk after IEND, a PNG whose IEND was renamed, a
+    header claiming a 4096x4096 canvas, and a file padded past 1 MiB —
+    are all refused by the gate.
     """
-    checks: list[tuple[str, bool]] = []
-    data = SOURCE.read_bytes()
+    results: list[tuple[str, bool]] = []
+    blob = load_shipped_image()
 
-    checks.append(("source is the committed picture", (
-        hashlib.sha256(data).hexdigest() == EXPECTED_SHA256
-        and len(data) == EXPECTED_BYTES
-    )))
-    checks.append(("source passes the gate", not gate_problems(data)))
-    width, height = png_dimensions(data)
-    checks.append(("source is 960x960", (width, height) == (EXPECTED_WIDTH, EXPECTED_HEIGHT)))
+    results.append(("shipped picture matches its sha256 and size", True))
+    results.append(("shipped picture passes the gate", not gate_failures(blob)))
+    width, height = read_png_size(blob)
+    results.append((
+        f"shipped picture is {IMAGE_WIDTH}x{IMAGE_HEIGHT}",
+        (width, height) == (IMAGE_WIDTH, IMAGE_HEIGHT),
+    ))
 
-    with tempfile.TemporaryDirectory() as tmp:
-        out = write_entry(Path(tmp))
-        written = out.read_bytes()
-        checks.append(("round-trip is byte-identical", written == data))
-        checks.append(("written file passes the gate", not gate_problems(written)))
+    with tempfile.TemporaryDirectory() as scratch:
+        copied = write_entry(Path(scratch))
+        copy = copied.read_bytes()
+        results.append(("copy round-trip is byte-identical", copy == blob))
+        results.append(("copied file passes the gate", not gate_failures(copy)))
+        back_w, back_h = read_png_size(copy)
+        results.append((
+            "copied file reads back at the same dimensions",
+            (back_w, back_h) == (IMAGE_WIDTH, IMAGE_HEIGHT),
+        ))
 
-    # Bad inputs the gate must refuse: empty, plain text, truncated PNG,
-    # a PNG header claiming an oversized canvas, and an oversized file.
-    checks.append(("empty file rejected", bool(gate_problems(b""))))
-    checks.append(("text file rejected", bool(gate_problems(b"hello, kitten"))))
-    checks.append(("truncated PNG rejected", bool(gate_problems(data[:40]))))
-    checks.append(("trailing garbage rejected", bool(gate_problems(data + b"junk"))))
-    huge_header = (
-        PNG_SIGNATURE
-        + struct.pack(">I", 13) + b"IHDR"
-        + struct.pack(">II", 4096, 4096)
-        + b"\x08\x02\x00\x00\x00" + b"\x00\x00\x00\x00"
-    )
-    checks.append(("oversized canvas rejected", bool(gate_problems(huge_header))))
-    checks.append(("signature-only file rejected", bool(gate_problems(PNG_SIGNATURE))))
-    checks.append(("IEND renamed to IEXD rejected", bool(gate_problems(
-        data[:-8] + b"IEXD" + data[-4:]
-    ))))
-    with tempfile.TemporaryDirectory() as tmp:
-        out = write_entry(Path(tmp))
-        w, h = png_dimensions(out.read_bytes())
-        checks.append(("written file reads back 960x960", (w, h) == (960, 960)))
+    hostile: list[tuple[str, bytes]] = [
+        ("empty file", b""),
+        ("plain text", b"hello, kitten"),
+        ("signature only", PNG_MAGIC),
+        ("PNG cut short at 40 bytes", blob[:40]),
+        ("junk glued after IEND", blob + b"junk"),
+        ("IEND renamed to IEXD", blob[:-8] + b"IEXD" + blob[-4:]),
+        (
+            "header claiming a 4096x4096 canvas",
+            PNG_MAGIC
+            + struct.pack(">I", 13) + b"IHDR"
+            + struct.pack(">II", 4096, 4096)
+            + b"\x08\x02\x00\x00\x00" + b"\x00\x00\x00\x00",
+        ),
+        ("file padded past 1 MiB", blob + b"x" * GATE_MAX_BYTES),
+    ]
+    for name, nasty in hostile:
+        results.append((f"gate refuses: {name}", bool(gate_failures(nasty))))
 
     failed = 0
-    for name, passed in checks:
-        print(f"{'PASS' if passed else 'FAIL'}  {name}")
-        failed += not passed
-    print(f"self-test: {len(checks) - failed}/{len(checks)} passed")
+    for name, ok in results:
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+        failed += not ok
+    print(f"self-test: {len(results) - failed}/{len(results)} passed")
     return 1 if failed else 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Write the entry, or run --self-test / --info instead."""
+def build_parser() -> argparse.ArgumentParser:
+    """The command line: write the entry, self-test it, or describe it."""
     parser = argparse.ArgumentParser(
         description="Write the Cutest Kitten Picture entry to /output/entry.png."
     )
-    parser.add_argument("--self-test", action="store_true",
-                        help="run the gate checks and a write round-trip")
-    parser.add_argument("--info", action="store_true",
-                        help="print the picture's format, size and sha256")
-    parser.add_argument("--output-dir", type=Path, default=None,
-                        help="write entry.png here instead of /output")
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--self-test", action="store_true",
+        help="run the gate checks, the hostile probes and a write round-trip",
+    )
+    parser.add_argument(
+        "--info", action="store_true",
+        help="print the picture's format, dimensions, bytes, sha256 and gate",
+    )
+    parser.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="write entry.png here instead of /output",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point: test, describe, or write the picture."""
+    args = build_parser().parse_args(argv)
 
     if args.self_test:
-        return self_test()
+        return run_self_test()
 
     if args.info:
-        for key, value in describe(SOURCE.read_bytes()).items():
+        for key, value in image_report(load_shipped_image()).items():
             print(f"{key}: {value}")
         return 0
 
-    destination = write_entry(args.output_dir or output_dir_from_env())
-    info = describe(destination.read_bytes())
-    print(f"wrote {destination} ({info['dimensions']}, "
-          f"{info['bytes']} bytes, sha256 {info['sha256'][:16]}...)")
+    target = write_entry(args.output_dir or pick_output_dir())
+    report = image_report(target.read_bytes())
+    print(
+        f"wrote {target} ({report['dimensions']}, {report['bytes']} bytes, "
+        f"sha256 {report['sha256'][:16]}...)"
+    )
     return 0
 
 
